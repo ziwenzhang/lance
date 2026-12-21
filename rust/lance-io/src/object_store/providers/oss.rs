@@ -10,6 +10,7 @@ use url::Url;
 
 use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
 use crate::object_store::opendal_store::OpendalStore;
+use crate::object_store::read_dir::{FirstPageListing, RecursiveList};
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
     ObjectStoreParams, ObjectStoreProvider, StorageOptions,
@@ -119,7 +120,7 @@ impl ObjectStoreProvider for OssStoreProvider {
         let base_options = Self::base_oss_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
 
-        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
+        let (inner, directory_store): (Arc<dyn RecursiveList>, Arc<dyn OSObjectStore>) =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
                 let dynamic = DynamicOpenDalStore::new(
                     format!("oss:{}", base_path),
@@ -138,6 +139,8 @@ impl ObjectStoreProvider for OssStoreProvider {
                 (Arc::new(store.clone()), Arc::new(store.directory_view()))
             };
 
+        let first_page_listing = FirstPageListing::StartAfter(Arc::downgrade(&inner));
+        let inner: Arc<dyn OSObjectStore> = inner;
         let mut url = base_path;
         if !url.path().ends_with('/') {
             url.set_path(&format!("{}/", url.path()));
@@ -167,9 +170,9 @@ impl ObjectStoreProvider for OssStoreProvider {
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
             store_prefix: self.calculate_object_store_prefix(&url, params.storage_options())?,
-            // Listed in full: no paginated lister covers OpenDAL yet.
+            // Non-recursive directory pages still use a full listing.
             paginated_lister: None,
-            native_s3_lister_backend: None,
+            first_page_listing: Some(first_page_listing),
             commit_handler_type: None,
         })
     }
@@ -177,6 +180,19 @@ impl ObjectStoreProvider for OssStoreProvider {
 
 #[cfg(test)]
 mod tests {
+    use crate::object_store::opendal_store::OpendalStore;
+    use crate::object_store::providers::BuiltinPhysicalStoreKind;
+    use crate::object_store::read_dir::{FirstPageListing, RecursiveList};
+    use crate::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+    use futures::TryStreamExt;
+    use http::{Request, Response};
+    use object_store::path::Path;
+    use opendal::{
+        Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator, services::Oss,
+    };
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -186,6 +202,98 @@ mod tests {
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
     use url::Url;
 
+    #[derive(Default)]
+    struct OssPages(Arc<AtomicUsize>);
+
+    impl HttpTransport for OssPages {
+        async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+            let url = Url::parse(&request.uri().to_string()).unwrap();
+            let params: HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(params["prefix"], "v/");
+            let (key, more, token) = match self.0.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    assert_eq!(params["max-keys"], "1");
+                    assert!(!params.contains_key("start-after"));
+                    ("v/#", true, "unused")
+                }
+                1 => {
+                    assert!(!params.contains_key("max-keys"));
+                    assert_eq!(params["start-after"], "v/#");
+                    assert!(!params.contains_key("continuation-token"));
+                    ("v/b", true, "next")
+                }
+                2 => {
+                    assert!(!params.contains_key("max-keys"));
+                    assert!(!params.contains_key("start-after"));
+                    assert_eq!(params["continuation-token"], "next");
+                    ("v/c", false, "")
+                }
+                _ => panic!("unexpected extra LIST"),
+            };
+            let body = Buffer::from(format!(
+                "<ListBucketResult><IsTruncated>{more}</IsTruncated><NextContinuationToken>{token}</NextContinuationToken><Contents><Key>{key}</Key><Size>1</Size><ETag>e</ETag><LastModified>2026-10-09T00:00:00Z</LastModified></Contents></ListBucketResult>"
+            ));
+            let len = body.len() as u64;
+            Ok(Response::builder()
+                .status(200)
+                .body(HttpBody::new(futures::stream::iter([Ok(body)]), Some(len)))
+                .unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn oss_resumes_after_first_page_at_default_size() {
+        let options = HashMap::from([
+            ("bucket".to_owned(), "example".to_owned()),
+            (
+                "endpoint".to_owned(),
+                "https://oss-cn-hangzhou.aliyuncs.com".to_owned(),
+            ),
+            ("region".to_owned(), "cn-hangzhou".to_owned()),
+            ("access_key_id".to_owned(), "test".to_owned()),
+            ("access_key_secret".to_owned(), "test".to_owned()),
+        ]);
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options.clone(),
+            ))),
+            ..Default::default()
+        };
+        let (store, dir) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "oss://example/v",
+            &params,
+        )
+        .await
+        .unwrap();
+        let mut store = (*store).clone();
+        let limit = NonZeroUsize::MIN;
+        assert!(
+            store
+                .try_list_with_first_page_limit(dir.clone(), limit)
+                .is_some()
+        );
+        let mock = OssPages::default();
+        let count = mock.0.clone();
+        let op = Operator::from_iter::<Oss>(options)
+            .unwrap()
+            .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(mock)));
+        let inner: Arc<dyn RecursiveList> = Arc::new(OpendalStore::new(op));
+        store.first_page_listing = Some(FirstPageListing::StartAfter(Arc::downgrade(&inner)));
+        store.inner = inner;
+        store.set_builtin_physical_store(Some(BuiltinPhysicalStoreKind::Oss));
+        let mut files = store
+            .try_list_with_first_page_limit(dir, limit)
+            .unwrap()
+            .map_ok(|m| m.location);
+        assert_eq!(files.try_next().await.unwrap(), Some(Path::from("v/#")));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            files.try_collect::<Vec<_>>().await.unwrap(),
+            [Path::from("v/b"), Path::from("v/c")]
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
     #[test]
     fn test_oss_alias_options_override_canonical_env_options() {
         let config = OssStoreProvider::normalize_oss_config(&HashMap::from([

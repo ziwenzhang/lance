@@ -423,9 +423,8 @@ pub struct ObjectStore {
     opendal_path_encoding: Option<std::sync::Weak<dyn OSObjectStore>>,
     // Bind the provider's commit policy to the selected inner store as well.
     commit_handler_type: Option<(CommitHandlerType, std::sync::Weak<dyn OSObjectStore>)>,
-    // Preserve provenance through known store layers. A custom provider can
-    // replace `inner` directly without clearing the native S3 lister.
-    native_s3_lister_backend: Option<std::sync::Weak<dyn OSObjectStore>>,
+    // Valid only while builtin_physical_store still identifies the selected backend.
+    first_page_listing: Option<read_dir::FirstPageListing>,
     // Set when constructed by a built-in physical provider; cleared if `inner` is replaced.
     builtin_physical_store: Option<(
         providers::BuiltinPhysicalStoreKind,
@@ -1457,7 +1456,7 @@ impl ObjectStore {
                 mutation_backend: None,
                 opendal_path_encoding: None,
                 commit_handler_type: None,
-                native_s3_lister_backend: None,
+                first_page_listing: None,
                 builtin_physical_store: None,
                 local_dir_operations: None,
                 directory_store: None,
@@ -2115,17 +2114,6 @@ impl ObjectStore {
         self.directory_store = store.map(|store| (store, Arc::downgrade(&self.inner)));
     }
 
-    fn has_native_s3_lister(&self) -> bool {
-        self.native_s3_lister_backend
-            .as_ref()
-            .is_some_and(|inner| inner.ptr_eq(&Arc::downgrade(&self.inner)))
-    }
-
-    fn set_native_s3_lister(&mut self, native_s3_lister_backend: bool) {
-        self.native_s3_lister_backend =
-            native_s3_lister_backend.then(|| Arc::downgrade(&self.inner));
-    }
-
     /// Built-in physical backend kind when `inner` still comes from a built-in local or cloud provider.
     #[doc(hidden)]
     pub fn builtin_physical_store_kind(&self) -> Option<providers::BuiltinPhysicalStoreKind> {
@@ -2151,7 +2139,6 @@ impl ObjectStore {
     pub fn apply_wrapper(&mut self, wrapper: &dyn WrappingObjectStore) {
         let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
-        let native_s3_lister_backend = self.has_native_s3_lister();
         let builtin_physical_store = self.builtin_physical_store_kind();
         let external = self
             .external_blob_inner
@@ -2174,7 +2161,10 @@ impl ObjectStore {
             .paginated_lister
             .take()
             .and_then(|lister| wrapper.wrap_paginated(&self.store_prefix, lister));
-        self.set_native_s3_lister(native_s3_lister_backend && self.paginated_lister.is_some());
+        // Only a wrapper that preserves native pagination can keep this optimization.
+        if self.paginated_lister.is_none() {
+            self.first_page_listing = None;
+        }
         self.set_builtin_physical_store(builtin_physical_store);
     }
 
@@ -4346,7 +4336,7 @@ impl ObjectStore {
             mutation_backend: None,
             opendal_path_encoding: None,
             commit_handler_type: None,
-            native_s3_lister_backend: None,
+            first_page_listing: None,
             builtin_physical_store: None,
             local_dir_operations: None,
             directory_store: None,

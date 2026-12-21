@@ -16,6 +16,7 @@
 //! all — nothing outside this module compares one token to another.
 
 use std::num::NonZeroUsize;
+use std::sync::Weak;
 
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
@@ -23,6 +24,7 @@ use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedLis
 use object_store::{ListResult, ObjectMeta, ObjectStore as OSObjectStore, path::Path};
 use tracing::instrument;
 
+use lance_core::utils::tracing::StreamTracingExt;
 use lance_core::{Error, Result};
 
 use super::{LIST_MAX_RETRIES, ListRetryStream, ObjectStore};
@@ -37,6 +39,45 @@ const DELIMITER: &str = "/";
 
 /// Operation label for the metrics and IO statistics a paginated listing records.
 const LIST_OP: &str = "list_paginated";
+
+// Only OpenDAL implements these listing modes in this crate today.
+#[cfg_attr(
+    not(any(
+        feature = "aws",
+        feature = "gcp",
+        feature = "azure",
+        feature = "oss",
+        feature = "tencent",
+        feature = "huggingface",
+        feature = "tos",
+        feature = "goosefs"
+    )),
+    expect(dead_code)
+)]
+pub(super) enum ListMode {
+    All,
+    After(Path),
+    LimitFirstPage(NonZeroUsize),
+}
+
+pub(super) trait RecursiveList: OSObjectStore {
+    fn list_files(
+        &self,
+        prefix: Option<&Path>,
+        mode: ListMode,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>>;
+}
+
+/// How an ordered recursive listing resumes at the default page size.
+#[derive(Clone)]
+pub(super) enum FirstPageListing {
+    /// The backend accepts a continuation token with a different page size.
+    #[cfg_attr(not(feature = "aws"), expect(dead_code))]
+    PageToken,
+    /// Resume exclusively after the last raw key before filtering or path encoding.
+    #[cfg_attr(not(any(feature = "tos", feature = "oss")), expect(dead_code))]
+    StartAfter(Weak<dyn RecursiveList>),
+}
 
 /// Options for [`ObjectStore::read_dir_page`].
 #[derive(Debug, Clone, Default)]
@@ -164,17 +205,24 @@ impl ObjectStore {
         dir: Path,
         limit: NonZeroUsize,
     ) -> Option<BoxStream<'static, object_store::Result<ObjectMeta>>> {
-        // S3 Standard supports ordered keys and continuing a listing with a
-        // different MaxKeys. The generic paginated API makes no such guarantees.
-        // The native S3 capability is bound to `inner`. A registered custom
-        // provider may reuse the scheme or even replace a native store's backend.
-        if self.scheme() != "s3"
-            || !self.list_is_lexically_ordered
-            || self.commit_handler_type().is_none()
-            || !self.has_native_s3_lister()
-        {
+        if !self.list_is_lexically_ordered {
             return None;
         }
+        // A custom provider may reuse a scheme or replace the selected store.
+        self.builtin_physical_store_kind()?;
+        match self.first_page_listing.as_ref()? {
+            FirstPageListing::PageToken => self.list_with_page_token(dir, limit),
+            FirstPageListing::StartAfter(lister) => self.list_with_start_after(lister, dir, limit),
+        }
+    }
+
+    fn list_with_page_token(
+        &self,
+        dir: Path,
+        limit: NonZeroUsize,
+    ) -> Option<BoxStream<'static, object_store::Result<ObjectMeta>>> {
+        // The registered store must still own the current backend.
+        self.commit_handler_type()?;
         let lister = self.paginated_lister.clone()?;
         let store = self.clone();
         let first = PaginatedListOptions {
@@ -197,6 +245,31 @@ impl ObjectStore {
             },
         );
         Some(pages.try_flatten().boxed())
+    }
+
+    #[instrument(name="list", level="debug", skip_all, fields(prefix = %dir, first_page_limit = %limit))]
+    fn list_with_start_after(
+        &self,
+        lister: &Weak<dyn RecursiveList>,
+        dir: Path,
+        limit: NonZeroUsize,
+    ) -> Option<BoxStream<'static, object_store::Result<ObjectMeta>>> {
+        // A custom wrapper may change the listing and cannot wrap this cursor.
+        if self.has_wrapper() {
+            return None;
+        }
+        let stream = lister
+            .upgrade()?
+            .list_files(Some(&dir), ListMode::LimitFirstPage(limit));
+        let stream = stream.stream_in_current_span().boxed();
+        self.io_tracker.record_read("list", dir, 0, None);
+        #[cfg(feature = "metrics")]
+        let stream = if let Some(base) = self.io_tracker.metrics_base() {
+            super::metrics::meter_list_stream(stream, base.to_owned())
+        } else {
+            stream
+        };
+        Some(stream)
     }
 
     /// One page from the backend's own paginated list API.
@@ -559,6 +632,66 @@ mod tests {
             }));
         }
         TestStore { store, requests }
+    }
+
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn native_token_listing_limits_only_the_first_request() {
+        let options = [
+            ("aws_region", "us-east-1"),
+            ("aws_endpoint", "http://127.0.0.1:1"),
+            ("aws_allow_http", "true"),
+            ("aws_access_key_id", "test"),
+            ("aws_secret_access_key", "test"),
+            ("use_opendal", "false"),
+        ];
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(
+                crate::object_store::StorageOptionsAccessor::with_static_options(
+                    options
+                        .into_iter()
+                        .map(|(k, v)| (k.into(), v.into()))
+                        .collect(),
+                ),
+            )),
+            ..Default::default()
+        };
+        let (native, dir) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "s3://example-bucket/v",
+            &params,
+        )
+        .await
+        .unwrap();
+        let mut fake = test_store(Pushdown, &["v/a", "v/b", "v/c"]).await;
+        fake.store.list_is_lexically_ordered = true;
+        let limit = NonZeroUsize::MIN;
+        assert!(
+            fake.store
+                .try_list_with_first_page_limit(dir.clone(), limit)
+                .is_none()
+        );
+        let mut store = (*native)
+            .clone()
+            .with_paginated_lister(fake.store.paginated_lister.unwrap());
+        let files = store
+            .try_list_with_first_page_limit(dir.clone(), limit)
+            .unwrap()
+            .map_ok(|m| m.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            files,
+            [Path::from("v/a"), Path::from("v/b"), Path::from("v/c")]
+        );
+        let reqs = fake.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].opts.max_keys, Some(1));
+        assert_eq!(reqs[1].opts.max_keys, None);
+        assert_eq!(reqs[1].opts.page_token.as_deref(), Some("1"));
+        store.inner = Arc::new(InMemory::new());
+        assert!(store.try_list_with_first_page_limit(dir, limit).is_none());
     }
 
     const TABLES: &[&str] = &[

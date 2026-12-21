@@ -441,8 +441,8 @@ impl ObjectStoreProvider for AwsStoreProvider {
 
         Ok(ObjectStore {
             directory_store: directory_store.map(|store| (store, Arc::downgrade(&inner))),
-            native_s3_lister_backend: (!use_opendal && !is_s3_express)
-                .then(|| Arc::downgrade(&inner)),
+            first_page_listing: (!use_opendal && !is_s3_express && base_path.scheme() == "s3")
+                .then_some(crate::object_store::read_dir::FirstPageListing::PageToken),
             mutation_backend: update_conditions.then(|| {
                 let kind = if use_opendal {
                     MutationBackend::OpenDalS3

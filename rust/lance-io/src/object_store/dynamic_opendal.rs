@@ -18,6 +18,7 @@ use tokio::sync::RwLock;
 
 use crate::object_store::StorageOptionsAccessor;
 use crate::object_store::opendal_store::OpendalStore;
+use crate::object_store::read_dir::{ListMode, RecursiveList};
 use lance_core::Result;
 
 type NormalizeConfigFn = fn(&HashMap<String, String>) -> Result<HashMap<String, String>>;
@@ -126,32 +127,30 @@ impl DynamicOpenDalStore {
         Ok(store)
     }
 
-    fn list_files(
-        &self,
-        prefix: Option<&Path>,
-        offset: Option<&Path>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let prefix = prefix.cloned();
-        let offset = offset.cloned();
-        let this = self.clone();
-        stream::once(async move {
-            this.current_store()
-                .await
-                .map_err(|e| this.map_store_error(e))
-        })
-        .map_ok(move |store| match offset.as_ref() {
-            Some(offset) => store.list_with_offset(prefix.as_ref(), offset),
-            None => store.list(prefix.as_ref()),
-        })
-        .try_flatten()
-        .boxed()
-    }
-
     fn map_store_error(&self, error: lance_core::Error) -> object_store::Error {
         object_store::Error::Generic {
             store: "DynamicOpenDalStore",
             source: Box::new(error),
         }
+    }
+}
+
+impl RecursiveList for DynamicOpenDalStore {
+    fn list_files(
+        &self,
+        prefix: Option<&Path>,
+        mode: ListMode,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let prefix = prefix.cloned();
+        let this = self.clone();
+        stream::once(async move {
+            this.current_store()
+                .await
+                .map_err(|e| this.map_store_error(e))
+                .map(|store| store.list_files(prefix.as_ref(), mode))
+        })
+        .try_flatten()
+        .boxed()
     }
 }
 
@@ -237,7 +236,7 @@ impl OSObjectStore for DynamicOpenDalStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.list_files(prefix, None)
+        self.list_files(prefix, ListMode::All)
     }
 
     fn list_with_offset(
@@ -245,7 +244,7 @@ impl OSObjectStore for DynamicOpenDalStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.list_files(prefix, Some(offset))
+        self.list_files(prefix, ListMode::After(offset.clone()))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {

@@ -17,6 +17,7 @@ use object_store::{
 use object_store_opendal::OpendalStore as InnerOpendalStore;
 use opendal::{ErrorKind, Operator};
 
+use super::read_dir::{ListMode, RecursiveList};
 use crate::object_reader::ConditionalGetSupport;
 use crate::object_store::SnapshotGet;
 use crate::object_store::hf_throttle::mark_huggingface_rate_limited;
@@ -42,29 +43,21 @@ pub(super) struct OpendalStore {
     is_huggingface: bool,
 }
 
-impl OpendalStore {
-    pub(super) fn new(operator: Operator) -> Self {
-        Self {
-            inner: InnerOpendalStore::new(operator.clone()),
-            operator,
-            is_directory_view: false,
-            snapshot_reads: None,
-            is_huggingface: false,
-            #[cfg(feature = "aws")]
-            s3: None,
-        }
-    }
-
+impl RecursiveList for OpendalStore {
     fn list_files(
         &self,
         prefix: Option<&Path>,
-        offset: Option<&Path>,
+        mode: ListMode,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let path = prefix.map_or_else(String::new, |prefix| {
             format!("{}/", opendal::raw::percent_decode_path(prefix.as_ref()))
         });
         let operator = self.operator.clone();
-        let offset = offset.cloned();
+        let (offset, first_page_limit) = match mode {
+            ListMode::All => (None, None),
+            ListMode::After(path) => (Some(path), None),
+            ListMode::LimitFirstPage(limit) => (None, Some(limit.get())),
+        };
         // The backend orders raw keys, but Path::from escapes some bytes. For
         // example, "#x" sorts before "$" while "%23x" sorts after it. If an
         // escape could move an earlier key past the offset, filter locally.
@@ -73,16 +66,32 @@ impl OpendalStore {
             .filter(|key| key.as_ref().bytes().all(|byte| byte > b'%'))
             .cloned();
         let listed = futures::stream::once(async move {
-            let needs_stat =
-                listed_offset.is_some() && operator.info().capability().list_with_start_after;
+            let capabilities = operator.info().capability();
+            let needs_stat = listed_offset.is_some() && capabilities.list_with_start_after;
             let mut listing = operator.lister_with(&path).recursive(true);
             if let Some(offset) = listed_offset
                 .as_ref()
-                .filter(|_| operator.info().capability().list_with_start_after)
+                .filter(|_| capabilities.list_with_start_after)
             {
                 listing = listing.start_after(offset.as_ref());
             }
-            let listed = listing.await.map_err(|error| opendal_error(error, &path))?;
+            let listed = match first_page_limit {
+                Some(limit)
+                    if capabilities.list_with_limit
+                        && capabilities.list_with_start_after
+                        && capabilities.list_with_recursive =>
+                {
+                    let first = listing
+                        .limit(limit)
+                        .await
+                        .map_err(|error| opendal_error(error, &path))?;
+                    resume_after_first_page(operator.clone(), path, first, limit).left_stream()
+                }
+                _ => listing
+                    .await
+                    .map_err(|error| opendal_error(error, &path))?
+                    .right_stream(),
+            };
             Ok::<_, object_store::Error>(
                 listed
                     .try_filter_map(move |entry| {
@@ -133,6 +142,20 @@ impl OpendalStore {
             })
             .boxed()
     }
+}
+
+impl OpendalStore {
+    pub(super) fn new(operator: Operator) -> Self {
+        Self {
+            inner: InnerOpendalStore::new(operator.clone()),
+            operator,
+            is_directory_view: false,
+            snapshot_reads: None,
+            is_huggingface: false,
+            #[cfg(feature = "aws")]
+            s3: None,
+        }
+    }
 
     pub(super) fn directory_view(&self) -> Self {
         Self {
@@ -157,6 +180,36 @@ impl OpendalStore {
         self.is_huggingface = true;
         self
     }
+}
+
+// OpenDAL applies its limit to every page and keeps continuation tokens private.
+// Resume at the last raw key before filtering markers or encoding Path parts.
+// Further pages use the default page size and OpenDAL's continuation token.
+fn resume_after_first_page(
+    operator: Operator,
+    path: String,
+    listed: opendal::Lister,
+    limit: usize,
+) -> impl futures::Stream<Item = opendal::Result<opendal::Entry>> {
+    futures::stream::try_unfold(
+        (listed, limit, operator, path),
+        |(mut listed, remaining, operator, path)| async move {
+            let Some(entry) = listed.try_next().await? else {
+                return Ok(None);
+            };
+            if remaining == 1 {
+                listed = operator
+                    .lister_with(&path)
+                    .recursive(true)
+                    .start_after(entry.path())
+                    .await?;
+            }
+            Ok(Some((
+                entry,
+                (listed, remaining.saturating_sub(1), operator, path),
+            )))
+        },
+    )
 }
 
 fn opendal_error(error: opendal::Error, path: &str) -> object_store::Error {
@@ -422,7 +475,7 @@ impl OSObjectStore for OpendalStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.list_files(prefix, None)
+        self.list_files(prefix, ListMode::All)
     }
 
     fn list_with_offset(
@@ -430,7 +483,7 @@ impl OSObjectStore for OpendalStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.list_files(prefix, Some(offset))
+        self.list_files(prefix, ListMode::After(offset.clone()))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
