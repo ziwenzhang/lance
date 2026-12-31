@@ -41,7 +41,7 @@ use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::session::session_from_handle;
 use crate::traits::{
-    FromJObjectWithEnv, IntoJava, JLance, export_iter, export_vec, import_vec,
+    ArrayListMethods, FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec,
     import_vec_from_method,
 };
 use crate::utils::{extract_storage_options, to_java_map, to_rust_map};
@@ -856,6 +856,7 @@ impl IntoJava for &FragmentUpdateResult {
 // Keep the class references and their constructor IDs in the same JNI local frame.
 // A subsequent export may run under a different class loader.
 pub(crate) struct FragmentConstructors<'local> {
+    lists: ArrayListMethods<'local>,
     fragment_class: JClass<'local>,
     fragment_ctor: JMethodID,
     file_class: JClass<'local>,
@@ -870,6 +871,7 @@ impl<'local> FragmentConstructors<'local> {
         let file_class = env.find_class(DATA_FILE_CLASS)?;
         let file_ctor = env.get_method_id(&file_class, "<init>", DATA_FILE_CONSTRUCTOR_SIG)?;
         Ok(Self {
+            lists: ArrayListMethods::new(env)?,
             fragment_class,
             fragment_ctor,
             file_class,
@@ -886,9 +888,11 @@ pub(crate) fn export_fragments<'local>(
         return export_vec(env, fragments);
     }
     let constructors = FragmentConstructors::new(env)?;
-    export_iter(env, fragments, |env, fragment| {
-        fragment.export(env, Some(&constructors))
-    })
+    constructors
+        .lists
+        .export_iter(env, fragments, |env, fragment| {
+            fragment.export(env, Some(&constructors))
+        })
 }
 
 pub(crate) trait ExportFragmentMetadata {
@@ -1035,10 +1039,15 @@ impl ExportFragmentMetadata for Fragment {
         env: &mut JNIEnv<'local>,
         constructors: Option<&FragmentConstructors<'_>>,
     ) -> Result<JObject<'local>> {
+        let lists = match constructors {
+            Some(constructors) => &constructors.lists,
+            None => &ArrayListMethods::new(env)?,
+        };
         let export_file =
             |env: &mut JNIEnv<'local>, file: &DataFile| file.export(env, constructors);
-        let files = export_iter(env, &self.files, export_file)?;
-        let referenced_data_files = export_iter(env, self.referenced_lance_files(), export_file)?;
+        let files = lists.export_iter(env, &self.files, export_file)?;
+        let referenced_data_files =
+            lists.export_iter(env, self.referenced_lance_files(), export_file)?;
         let deletion_file = match &self.deletion_file {
             Some(f) => f.into_java(env)?,
             None => JObject::null(),
@@ -1065,7 +1074,7 @@ impl ExportFragmentMetadata for Fragment {
             None => JObject::null(),
         };
         let metadata = to_java_map(env, &self.metadata)?;
-        let overlays = export_iter(env, &self.overlays, |env, overlay| {
+        let overlays = lists.export_iter(env, &self.overlays, |env, overlay| {
             overlay.export(env, constructors)
         })?;
 

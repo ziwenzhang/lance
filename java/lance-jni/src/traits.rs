@@ -4,7 +4,10 @@
 use std::collections::HashMap;
 
 use jni::JNIEnv;
-use jni::objects::{JIntArray, JLongArray, JMap, JObject, JString, JValue, JValueGen};
+use jni::objects::{
+    JClass, JIntArray, JLongArray, JMap, JMethodID, JObject, JString, JValue, JValueGen,
+};
+use jni::signature::{Primitive, ReturnType};
 
 use crate::error::Result;
 
@@ -124,26 +127,46 @@ pub fn export_vec<'a, 'b, T>(env: &mut JNIEnv<'a>, vec: &'b [T]) -> Result<JObje
 where
     &'b T: IntoJava,
 {
-    export_iter(env, vec, |env, item| item.into_java(env))
+    ArrayListMethods::new(env)?.export_iter(env, vec, |env, item| item.into_java(env))
 }
 
-pub(crate) fn export_iter<'local, T>(
-    env: &mut JNIEnv<'local>,
-    items: impl IntoIterator<Item = T>,
-    convert: impl Fn(&mut JNIEnv<'local>, T) -> Result<JObject<'local>>,
-) -> Result<JObject<'local>> {
-    let array_list_class = env.find_class("java/util/ArrayList")?;
-    let array_list = env.new_object(array_list_class, "()V", &[])?;
-    for item in items {
-        let obj = &convert(env, item)?;
-        env.call_method(
-            &array_list,
-            "add",
-            "(Ljava/lang/Object;)Z",
-            &[JValueGen::Object(obj)],
-        )?;
+/// Reuse the class and method IDs across nested lists in one JNI call.
+pub(crate) struct ArrayListMethods<'local> {
+    class: JClass<'local>,
+    ctor: JMethodID,
+    add: JMethodID,
+}
+
+impl<'local> ArrayListMethods<'local> {
+    pub(crate) fn new(env: &mut JNIEnv<'local>) -> Result<Self> {
+        let class = env.find_class("java/util/ArrayList")?;
+        let ctor = env.get_method_id(&class, "<init>", "()V")?;
+        let add = env.get_method_id(&class, "add", "(Ljava/lang/Object;)Z")?;
+        Ok(Self { class, ctor, add })
     }
-    Ok(array_list)
+
+    pub(crate) fn export_iter<'a, T>(
+        &self,
+        env: &mut JNIEnv<'a>,
+        items: impl IntoIterator<Item = T>,
+        convert: impl Fn(&mut JNIEnv<'a>, T) -> Result<JObject<'a>>,
+    ) -> Result<JObject<'a>> {
+        // SAFETY: ctor is the no-argument constructor of the retained ArrayList class.
+        let list = unsafe { env.new_object_unchecked(&self.class, self.ctor, &[])? };
+        for item in items {
+            let obj = convert(env, item)?;
+            // SAFETY: list is an ArrayList and add(Object) takes one reference and returns boolean.
+            unsafe {
+                env.call_method_unchecked(
+                    &list,
+                    self.add,
+                    ReturnType::Primitive(Primitive::Boolean),
+                    &[JValue::Object(&obj).as_jni()],
+                )?;
+            }
+        }
+        Ok(list)
+    }
 }
 
 pub fn import_vec<'local>(env: &mut JNIEnv<'local>, obj: &JObject) -> Result<Vec<JObject<'local>>> {

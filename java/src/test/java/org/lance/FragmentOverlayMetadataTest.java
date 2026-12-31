@@ -95,13 +95,20 @@ public class FragmentOverlayMetadataTest {
         long sharedVersion = withShared.version();
         long sparseVersion = withBoth.version();
 
-        FragmentMetadata sharedMeta = withBoth.getFragments().get(0).metadata();
-        FragmentMetadata sparseMeta = withBoth.getFragments().get(1).metadata();
+        List<Fragment> fragments = withBoth.getFragments();
+        FragmentMetadata sharedMeta = fragments.get(0).metadata();
+        FragmentMetadata sparseMeta = fragments.get(1).metadata();
         assertEquals(1, sharedMeta.getOverlays().size());
         assertEquals(1, sparseMeta.getOverlays().size());
 
         DataOverlay.DataOverlayFile sharedOverlay = sharedMeta.getOverlays().get(0);
         DataOverlay.DataOverlayFile sparseOverlay = sparseMeta.getOverlays().get(0);
+        assertEquals(
+            List.of(sharedMeta.getFiles().get(0), sharedOverlay.getDataFile()),
+            sharedMeta.getReferencedLanceFiles());
+        assertEquals(
+            List.of(sparseMeta.getFiles().get(0), sparseOverlay.getDataFile()),
+            sparseMeta.getReferencedLanceFiles());
         assertTrue(sharedOverlay.getCoverage().isShared());
         assertFalse(sparseOverlay.getCoverage().isShared());
         assertEquals(sharedVersion, sharedOverlay.getCommittedVersion());
